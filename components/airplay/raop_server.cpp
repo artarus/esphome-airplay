@@ -8,13 +8,18 @@
 #include "esphome/core/hal.h"
 
 #include <esp_mac.h>
+#include <esp_idf_version.h>
 #include <mdns.h>
 #include <esp_alac_dec.h>
-#include <mbedtls/aes.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/pk.h>
+#if ESP_IDF_VERSION_MAJOR >= 6
+#include <psa/crypto.h>
+#else
+#include <mbedtls/aes.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/ctr_drbg.h>
+#endif
 #include <arpa/inet.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
@@ -69,9 +74,36 @@ static std::string encode_base64(const uint8_t *data, size_t size) {
 // not public-key encryption. The ANNOUNCE key uses RSA-OAEP/SHA-1.
 static bool rsa_operation(const std::vector<uint8_t> &input, bool challenge, std::vector<uint8_t> &output) {
   mbedtls_pk_context key;
+  mbedtls_pk_init(&key);
+#if ESP_IDF_VERSION_MAJOR >= 6
+  int result = mbedtls_pk_parse_key(&key, reinterpret_cast<const uint8_t *>(RAOP_PRIVATE_KEY),
+                                   sizeof(RAOP_PRIVATE_KEY), nullptr, 0);
+  psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+  const auto usage = challenge ? PSA_KEY_USAGE_SIGN_HASH : PSA_KEY_USAGE_DECRYPT;
+  const auto algorithm = challenge ? PSA_ALG_RSA_PKCS1V15_SIGN_RAW : PSA_ALG_RSA_OAEP(PSA_ALG_SHA_1);
+  if (result == 0) result = mbedtls_pk_get_psa_attributes(&key, usage, &attributes);
+  if (result == 0) {
+    psa_set_key_usage_flags(&attributes, usage);
+    psa_set_key_algorithm(&attributes, algorithm);
+    mbedtls_svc_key_id_t key_id{};
+    result = mbedtls_pk_import_into_psa(&key, &attributes, &key_id);
+    if (result == 0) {
+      output.resize(PSA_BITS_TO_BYTES(mbedtls_pk_get_bitlen(&key)));
+      size_t written = 0;
+      if (challenge) {
+        result = psa_sign_hash(key_id, algorithm, input.data(), input.size(), output.data(), output.size(), &written);
+      } else {
+        result = psa_asymmetric_decrypt(key_id, algorithm, input.data(), input.size(), nullptr, 0,
+                                        output.data(), output.size(), &written);
+      }
+      psa_destroy_key(key_id);
+      output.resize(written);
+    }
+  }
+  psa_reset_key_attributes(&attributes);
+#else
   mbedtls_entropy_context entropy;
   mbedtls_ctr_drbg_context rng;
-  mbedtls_pk_init(&key);
   mbedtls_entropy_init(&entropy);
   mbedtls_ctr_drbg_init(&rng);
   const uint8_t personalization[] = "esphome-airplay";
@@ -101,11 +133,48 @@ static bool rsa_operation(const std::vector<uint8_t> &input, bool challenge, std
       result = -1;
     }
   }
-  mbedtls_pk_free(&key);
   mbedtls_ctr_drbg_free(&rng);
   mbedtls_entropy_free(&entropy);
+#endif
+  mbedtls_pk_free(&key);
   if (result != 0) output.clear();
   return result == 0;
+}
+
+static bool decrypt_audio(uint8_t *data, size_t size, const std::array<uint8_t, 16> &key,
+                          std::array<uint8_t, 16> iv) {
+  // A partial block at the end of an RTP payload is sent in plaintext.
+  size -= size % iv.size();
+  if (size == 0) return true;
+#if ESP_IDF_VERSION_MAJOR >= 6
+  psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+  psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_DECRYPT);
+  psa_set_key_algorithm(&attributes, PSA_ALG_CBC_NO_PADDING);
+  mbedtls_svc_key_id_t key_id{};
+  if (psa_import_key(&attributes, key.data(), key.size(), &key_id) != PSA_SUCCESS) return false;
+
+  psa_cipher_operation_t operation = PSA_CIPHER_OPERATION_INIT;
+  size_t written = 0;
+  std::array<uint8_t, 16> final_block{};
+  size_t final_size = 0;
+  bool ok = psa_cipher_decrypt_setup(&operation, key_id, PSA_ALG_CBC_NO_PADDING) == PSA_SUCCESS &&
+            psa_cipher_set_iv(&operation, iv.data(), iv.size()) == PSA_SUCCESS &&
+            psa_cipher_update(&operation, data, size, data, size, &written) == PSA_SUCCESS &&
+            psa_cipher_finish(&operation, final_block.data(), final_block.size(), &final_size) == PSA_SUCCESS &&
+            written == size && final_size == 0;
+  psa_cipher_abort(&operation);
+  psa_destroy_key(key_id);
+  return ok;
+#else
+  mbedtls_aes_context aes;
+  mbedtls_aes_init(&aes);
+  int result = mbedtls_aes_setkey_dec(&aes, key.data(), key.size() * 8);
+  if (result == 0)
+    result = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, size, iv.data(), data, data);
+  mbedtls_aes_free(&aes);
+  return result == 0;
+#endif
 }
 
 static std::string sdp_attribute(const std::string &body, const char *key) {
@@ -138,6 +207,9 @@ static int open_listener(int family) {
 }
 
 bool RaopServer::start(AirplayMediaSource *source, const std::string &name, size_t buffer_frames) {
+#if ESP_IDF_VERSION_MAJOR >= 6
+  if (psa_crypto_init() != PSA_SUCCESS) return false;
+#endif
   if (this->remote_control_ && !this->remote_tracks_)
     this->remote_tracks_ = xQueueCreateStatic(TRACK_QUEUE_LENGTH, sizeof(RemoteTrackCommand),
                                              this->remote_tracks_storage_.data(), &this->remote_tracks_control_);
@@ -769,18 +841,9 @@ bool RaopServer::receive_packet_(size_t index) {
     this->read_sequence_ = sequence;
     this->latest_sequence_ = uint16_t(sequence - 1);
   }
-  if (this->encrypted_) {
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    auto iv = this->aes_iv_;
-    int result = mbedtls_aes_setkey_dec(&aes, this->aes_key_.data(), 128);
-    if (result == 0)
-      result = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, received & ~15, iv.data(), data, data);
-    mbedtls_aes_free(&aes);
-    if (result != 0) {
-      xSemaphoreGive(this->audio_mutex_);
-      return false;
-    }
+  if (this->encrypted_ && !decrypt_audio(data, received, this->aes_key_, this->aes_iv_)) {
+    xSemaphoreGive(this->audio_mutex_);
+    return false;
   }
   auto &frame = this->frames_[sequence % this->buffer_frames_];
   esp_audio_dec_in_raw_t raw{};

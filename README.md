@@ -9,9 +9,10 @@ AirPlay 2 is *not* supported, as I did not feel comfortable trying to implement 
 ## Requirements
 
 - ESPHome 2026.9.1 or newer, with support for the `media_source` and `speaker_source` APIs.
-- ESP32 or ESP32-S3 using ESP-IDF with PSRAM enabled.
+- ESP32, ESP32-C5, ESP32-P4, ESP32-S2, ESP32-S3, or ESP32-S31 using ESP-IDF with PSRAM enabled.
+- ESP32-S31 requires ESP-IDF 6.1 or newer and uses octal PSRAM. For I²S output on the ESP32-S31, use ESPHome 2026.11.0 or newer.
 - An ESPHome speaker that accepts 44.1 kHz, 16-bit stereo. Use a native resampler speaker if the output requires another rate.
-- Network supporting mDNS.
+- Network supporting mDNS. ESP32-P4 can use Ethernet with an external PHY.
 
 ## Configuration example
 This isn't a standalone config, just an example. You'll need a working speaker first, then you can simply set AirPlay as one of the native `media_source`s.

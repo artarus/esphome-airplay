@@ -85,7 +85,9 @@ CONFIG_SCHEMA = cv.All(
         }
     ).extend(cv.COMPONENT_SCHEMA),
     cv.only_on_esp32,
-    esp32.only_on_variant(supported=["ESP32", "ESP32S3"]),
+    esp32.only_on_variant(
+        supported=["ESP32", "ESP32C5", "ESP32P4", "ESP32S2", "ESP32S3", "ESP32S31"],
+    ),
     _validate_framework,
     _request_networking,
     _remote_socket_usage,
@@ -156,6 +158,11 @@ async def to_code(config):
         cg.add(var.set_output_drops_sensor(entity))
     esp32.add_idf_component(name="espressif/esp_audio_codec", ref="2.5.0")
     esp32.add_idf_sdkconfig_option("CONFIG_AUDIO_DECODER_ALAC_SUPPORT", True)
+    if esp32.idf_version() >= cv.Version(6, 0, 0):
+        # AirPlay uses these even when the build has no TLS clients.
+        esp32.add_idf_sdkconfig_option("CONFIG_MBEDTLS_PEM_PARSE_C", True)
+        esp32.add_idf_sdkconfig_option("CONFIG_MBEDTLS_RSA_C", True)
+        esp32.add_idf_sdkconfig_option("CONFIG_MBEDTLS_SHA1_C", True)
     # TCP high-performance settings do not enlarge the UDP socket mailbox.
     esp32.add_idf_sdkconfig_option(
         "CONFIG_LWIP_UDP_RECVMBOX_SIZE", config["udp_receive_buffer_packets"]
